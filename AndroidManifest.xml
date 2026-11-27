@@ -72,6 +72,12 @@
             android:authorities="com.android.bluetooth.bthelper.androidx-startup"
             tools:replace="android:authorities" />
         <provider
+            android:name=".buds.BudsSpatialProvider"
+            android:authorities="com.android.bluetooth.bthelper.buds.spatial"
+            android:directBootAware="true"
+            android:exported="true"
+            android:permission="android.permission.BLUETOOTH_PRIVILEGED" />
+        <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="com.android.bluetooth.bthelper.fileprovider"
             android:exported="false"
