@@ -291,19 +291,3 @@ class Capabilities {
         val EAR_DETECTION = byteArrayOf(0x06)
     }
 }
-
-fun isHeadTrackingData(data: ByteArray): Boolean {
-    if (data.size <= 60) return false
-
-    val prefixPattern = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x17, 0x00, 0x00, 0x00, 0x10, 0x00)
-
-    for (i in prefixPattern.indices) {
-        if (data[i] != prefixPattern[i].toByte()) return false
-    }
-
-    if (data[10] != 0x44.toByte() && data[10] != 0x45.toByte()) return false
-
-    if (data[11] != 0x00.toByte()) return false
-
-    return true
-}

@@ -12,6 +12,8 @@ import com.android.bluetooth.bthelper.Constants
 import com.android.bluetooth.bthelper.utils.models.*
 
 object AirPodsParser {
+    private val fifthGeneration = AirPods5()
+    private val fifthGenerationIds = setOf(0x3020, 0x3220, 0x3620, 0x3720)
 
     val models: List<IPods> =
         listOf(
@@ -20,6 +22,7 @@ object AirPodsParser {
             AirPods3(),
             AirPods4(),
             AirPods4Anc(),
+            fifthGeneration,
             AirPodsPro(),
             AirPodsPro2(),
             AirPodsPro2UsbC(),
@@ -44,9 +47,8 @@ object AirPodsParser {
     internal fun modelFromPnpId(source: Int, vendor: Int, product: Int): IPods? {
         // Product IDs are numeric in DIP/DIS; proximity packets present the bytes in reverse order.
         if (source != 1 || vendor != 0x004c) return null
-        return models.firstOrNull {
-            (java.lang.Short.reverseBytes(it.modelId.toShort()).toInt() and 0xffff) == product
-        }
+        val id = java.lang.Short.reverseBytes(product.toShort()).toInt() and 0xffff
+        return findModel(id)
     }
 
     internal fun modelFromGattPnpId(value: ByteArray): IPods? {
@@ -242,8 +244,14 @@ object AirPodsParser {
         )
     }
 
+    private fun findModel(modelId: Int): IPods? = when {
+        modelId == 0 -> null
+        modelId in fifthGenerationIds -> fifthGeneration
+        else -> models.firstOrNull { it.modelId == modelId }
+    }
+
     private fun getModel(modelId: Int, color: Int): IPods? {
-        val model = models.find { modelId == it.modelId }
+        val model = findModel(modelId)
         model?.color = color
         return model
     }

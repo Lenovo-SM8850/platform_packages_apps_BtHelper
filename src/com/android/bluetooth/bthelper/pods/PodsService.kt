@@ -30,6 +30,8 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.hardware.input.InputManager
+import android.media.AudioManager
+import android.media.Spatializer
 import android.net.Uri
 import android.os.Handler
 import android.os.IBinder
@@ -77,7 +79,6 @@ import com.android.bluetooth.bthelper.utils.CameraStateMonitor
 import com.android.bluetooth.bthelper.utils.DeviceIdentificationSdp
 import com.android.bluetooth.bthelper.utils.DeviceInformationGatt
 import com.android.bluetooth.bthelper.utils.GestureDetector
-import com.android.bluetooth.bthelper.utils.HeadTracking
 import com.android.bluetooth.bthelper.utils.KeyStorageManager
 import com.android.bluetooth.bthelper.utils.MediaController
 import com.android.bluetooth.bthelper.utils.PodsBatteryMetadata
@@ -86,7 +87,7 @@ import com.android.bluetooth.bthelper.utils.PodsUuidListener
 import com.android.bluetooth.bthelper.utils.StemAction
 import com.android.bluetooth.bthelper.utils.UuidReceiver
 import com.android.bluetooth.bthelper.utils.clearLegacySettingsSlice
-import com.android.bluetooth.bthelper.utils.isHeadTrackingData
+import com.android.bluetooth.bthelper.utils.models.AirPods5
 import com.android.bluetooth.bthelper.utils.models.AirPodsPro2Clone
 import com.android.bluetooth.bthelper.utils.models.IPods
 import com.android.bluetooth.bthelper.utils.models.RegularPods
@@ -103,8 +104,6 @@ import java.io.File
 import java.io.FileDescriptor
 import java.io.FileOutputStream
 import java.io.PrintWriter
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlinx.coroutines.CoroutineScope
@@ -163,7 +162,7 @@ class PodsService :
     private val batteryMetadata = PodsBatteryMetadata()
     private var lastWidgetBattery = BluetoothDevice.BATTERY_LEVEL_UNKNOWN
 
-    private var currentDevice: BluetoothDevice? = null
+    @Volatile private var currentDevice: BluetoothDevice? = null
 
     @Volatile private var initialMetadataSet = false
     private var publishedModel: IPods? = null
@@ -223,9 +222,26 @@ class PodsService :
     private var conversAwareNotif = AirPodsNotifications.ConversationalAwarenessNotification()
     val handler = Handler(Looper.getMainLooper())
 
-    @Volatile var isHeadTrackingActive = false
+    @Volatile private var isHeadTrackingActive = false
+    private data class HeadTrackingStream(val service: Int, val intervalUs: Int) {
+        fun start(socket: BluetoothSocket): Boolean = when (service) {
+            0x4f -> AACPManager.setMotionServiceInterval(socket, service, intervalUs)
+            else -> AACPManager.sendStartHeadTracking(socket, service == 0x10, intervalUs)
+        }
 
-    private var headTrackingUsesAlternatePackets = false
+        fun stop(socket: BluetoothSocket): Boolean = when (service) {
+            0x4f -> AACPManager.setMotionServiceInterval(socket, 0x10, 0)
+            else -> AACPManager.sendStopHeadTracking(socket, service == 0x10)
+        }
+    }
+
+    private var headTrackingStream: HeadTrackingStream? = null
+    private var headTrackingSocket: BluetoothSocket? = null
+    private var platformTracker: PodsHeadTracker? = null
+    private var platformTracking = false
+    private var skipGestureSample = false
+    private var platformTrackerJob: Job? = null
+
     var uuidReceiver: UuidReceiver? = null
     var a2dpReceiver: A2dpReceiver? = null
     var bleManager: BLEManager? = null
@@ -473,13 +489,19 @@ class PodsService :
 
     override fun onShowNearbyUI(sender: String) = Unit
 
-    override fun onHeadTrackingReceived(headTracking: ByteArray) {
-        if (isHeadTrackingData(headTracking)) {
-            observeControl(AccessoryControls.HEAD_GESTURE_REPORTS)
-        }
+    @Synchronized
+    override fun onHeadTrackingReceived(socket: BluetoothSocket, packet: ByteArray) {
+        if (activeSocket !== socket || headTrackingSocket !== socket) return
+        val stream = headTrackingStream ?: return
+        val motion = PodsHeadTracker.decodeMotion(packet, stream.service) ?: return
+        observeControl(AccessoryControls.HEAD_GESTURE_REPORTS)
+        if (platformTracking) platformTracker?.publish(motion)
         if (isHeadTrackingActive) {
-            HeadTracking.processPacket(headTracking)
-            processHeadTrackingData(headTracking)
+            if (!skipGestureSample) {
+                gestureDetector?.processHeadOrientation(motion.horizontal, motion.vertical)
+            }
+            // Gesture thresholds were tuned for the original 40 ms motion stream.
+            skipGestureSample = stream.intervalUs == 20_000 && !skipGestureSample
         }
     }
 
@@ -552,11 +574,15 @@ class PodsService :
     }
 
     @Synchronized
-    override fun onUnknownPacketReceived(packet: ByteArray) {
+    override fun onUnknownPacketReceived(socket: BluetoothSocket, packet: ByteArray) {
         val device = currentDevice ?: return
-        if (hasVerifiedModel || accessoryModel != null) return
-        accessoryModel = AirPodsParser.parseDeviceInformation(packet) ?: return
+        if (BluetoothConnectionManager.currentSocket !== socket || socket.remoteDevice != device) return
+        val model = AirPodsParser.parseDeviceInformation(packet) ?: return
+        if (model !is AirPods5 && (hasVerifiedModel || accessoryModel != null)) return
+        if (accessoryModel === model) return
+        accessoryModel = model
         updatePodsStatus(device)
+        refreshHeadTrackingStream()
     }
 
     @Synchronized
@@ -696,13 +722,6 @@ class PodsService :
     @Synchronized
     private fun registerA2dpConnectionReceiver() {
         currentDevice?.let { a2dpReceiver?.onCreate(this, it) }
-    }
-
-    @Synchronized
-    fun processHeadTrackingData(data: ByteArray) {
-        val horizontal = ByteBuffer.wrap(data, 51, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt()
-        val vertical = ByteBuffer.wrap(data, 53, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt()
-        gestureDetector?.processHeadOrientation(horizontal, vertical)
     }
 
     private fun initializeConfig() {
@@ -887,6 +906,7 @@ class PodsService :
         return true
     }
 
+    @Synchronized
     private fun onAacpLink(socket: BluetoothSocket, connected: Boolean) {
         val device = currentDevice ?: return
         if (socket.remoteDevice != device) return
@@ -901,6 +921,7 @@ class PodsService :
                 device.setLowLatencyAudioAllowed(state.value(Control.LOW_LATENCY_AUDIO) == 1)
             }
             setupStemActions()
+            startPlatformHeadTrackerUpdates()
         } else if (activeSocket === socket) {
             activeSocket = null
             activeSession = 0L
@@ -908,6 +929,7 @@ class PodsService :
             AACPManager.disconnected()
             batterySourceSocket = null
             isHeadTrackingActive = false
+            stopPlatformHeadTrackerUpdates()
             gestureDetector?.stopDetection()
             MediaController.stopSpeaking(immediate = true)
             earDetectNotif = AirPodsNotifications.EarDetection()
@@ -927,6 +949,11 @@ class PodsService :
         sharedPreferences = getSharedPreferences()
         initializeConfig()
         sharedPreferences?.registerOnSharedPreferenceChangeListener(this@PodsService)
+
+        platformTracker =
+            getSystemService(AudioManager::class.java)?.spatializer
+                ?.takeIf { it.immersiveAudioLevel != Spatializer.SPATIALIZER_IMMERSIVE_LEVEL_NONE }
+                ?.let(::PodsHeadTracker)
 
         keyStorageManager = KeyStorageManager()
         uuidReceiver = UuidReceiver(this)
@@ -983,6 +1010,7 @@ class PodsService :
         return START_NOT_STICKY
     }
 
+    @Synchronized
     private fun attachDevice(device: BluetoothDevice) {
         currentDevice = device
         val services = device.uuids
@@ -1000,7 +1028,7 @@ class PodsService :
                 handler.post {
                     if (activeSocket === socket && BluetoothConnectionManager.currentSocket === socket &&
                         currentDevice?.bondState == BluetoothDevice.BOND_BONDED
-                    ) AACPManager.receivePacket(packet)
+                    ) AACPManager.receivePacket(socket, packet)
                 }
             },
         )
@@ -1011,6 +1039,7 @@ class PodsService :
         if (!DeviceIdentificationSdp.request(device)) maybeProbeGatt(device)
     }
 
+    @Synchronized
     private fun detachDevice() {
         val device = synchronized(this) {
             val device = currentDevice ?: return
@@ -1019,6 +1048,8 @@ class PodsService :
             discoveryPublished = false
             device
         }
+        stopHeadTracking()
+        stopPlatformHeadTrackerUpdates()
         AccessoryControls.end(device.address)
         activeSocket = null
         activeSession = 0L
@@ -1164,6 +1195,7 @@ class PodsService :
 
     override fun onDestroy() {
         detachDevice()
+        synchronized(this) { platformTracker = null }
         sharedPreferences?.unregisterOnSharedPreferenceChangeListener(this)
 
         cameraStateMonitor?.unregisterListener(this)
@@ -1199,26 +1231,93 @@ class PodsService :
         super.onDestroy()
     }
 
+    @Synchronized
     private fun startHeadTracking(): Boolean {
-        val state = AccessoryControls.state.value
-        if (!state.supports(Control.HEAD_GESTURES)) return false
+        if (!AccessoryControls.state.value.supports(Control.HEAD_GESTURES) || activeSocket == null) return false
         if (isHeadTrackingActive) return true
-        val socket = activeSocket ?: return false
-        val alternate = state.value(Control.ALTERNATE_HEAD_TRACKING_PACKETS) == 1
-        val packet = AACPManager.createDataPacket(AACPManager.createStartHeadTrackingPacket(alternate))
-        if (!AACPManager.sendPacket(packet, socket)) return false
-        headTrackingUsesAlternatePackets = alternate
         isHeadTrackingActive = true
-        HeadTracking.reset()
-        return true
+        skipGestureSample = false
+        refreshHeadTrackingStream()
+        if (headTrackingStream != null) return true
+        isHeadTrackingActive = false
+        return false
     }
 
+    @Synchronized
     private fun stopHeadTracking() {
         if (!isHeadTrackingActive) return
         isHeadTrackingActive = false
-        val socket = activeSocket ?: return
-        val packet = AACPManager.createDataPacket(AACPManager.createStopHeadTrackingPacket(headTrackingUsesAlternatePackets))
-        AACPManager.sendPacket(packet, socket)
+        refreshHeadTrackingStream()
+    }
+
+    private fun startPlatformHeadTrackerUpdates() {
+        if (platformTracker == null || platformTrackerJob != null) return
+        platformTrackerJob = serviceScope.launch(Dispatchers.Main) {
+            while (true) {
+                refreshPlatformHeadTracker()
+                delay(300)
+            }
+        }
+    }
+
+    private fun stopPlatformHeadTrackerUpdates() {
+        platformTrackerJob?.cancel()
+        platformTrackerJob = null
+        platformTracking = false
+        platformTracker?.close()
+        refreshHeadTrackingStream()
+    }
+
+    @Synchronized
+    private fun refreshPlatformHeadTracker() {
+        val tracker = platformTracker ?: return
+        val device = currentDevice
+        if (device == null || device.bondState != BluetoothDevice.BOND_BONDED ||
+            !AccessoryControls.state.value.supports(Control.HEAD_GESTURES) ||
+            activeSocket?.remoteDevice != device
+        ) {
+            platformTracking = false
+            tracker.close()
+        } else {
+            val reporting = tracker.open(device.address) && tracker.isReporting()
+            if (reporting != platformTracking) {
+                platformTracking = reporting
+                tracker.resetPose()
+            }
+        }
+        refreshHeadTrackingStream()
+    }
+
+    // Both consumers use the same motion subscription on the active AACP socket.
+    private fun refreshHeadTrackingStream() {
+        val socket = activeSocket?.takeIf { BluetoothConnectionManager.currentSocket === it }
+        if (headTrackingSocket !== socket) {
+            headTrackingSocket = socket
+            headTrackingStream = null
+            platformTracker?.resetPose()
+        }
+        val device = currentDevice
+        if (socket == null || device == null || socket.remoteDevice != device) return
+        val state = AccessoryControls.state.value
+        val selected = if (state.supports(Control.HEAD_GESTURES) && (isHeadTrackingActive || platformTracking)) {
+            val service = when {
+                profileModel is AirPods5 -> 0x4f
+                state.value(Control.ALTERNATE_HEAD_TRACKING_PACKETS) == 1 -> 0x10
+                else -> 0x0e
+            }
+            HeadTrackingStream(service, if (service == 0x4f || !platformTracking) 40_000 else 20_000)
+        } else {
+            null
+        }
+        val running = headTrackingStream
+        if (running == selected) return
+        if (running != null && !running.stop(socket)) return
+        headTrackingStream = null
+        if (selected?.start(socket) == true) {
+            headTrackingStream = selected
+            skipGestureSample = false
+            platformTracker?.resetPose()
+        }
     }
 
     private fun resToFile(resId: Int): File? {
@@ -1431,15 +1530,16 @@ class PodsService :
     // and send broadcast that device status has changed
     @Synchronized
     private fun updatePodsStatus(device: BluetoothDevice, publishBattery: Boolean = false) {
-        val model = if (hasVerifiedModel) {
-            reportedModel
-        } else {
-            sdpModel ?: accessoryModel ?: gattModel ?: reportedModel
+        val model = when {
+            accessoryModel is AirPods5 -> accessoryModel
+            hasVerifiedModel -> reportedModel
+            else -> sdpModel ?: accessoryModel ?: gattModel ?: reportedModel
         }
         if (model !== profileModel) {
             profileModel = model
             AccessoryControls.declare(device.address, AccessoryControls.profile(model))
             if (hasStandardModel) setupStemActions()
+            refreshHeadTrackingStream()
         }
         val presentation = model ?: when {
             airohaService && batterySourceSocket != null && hasSplitBattery -> airohaEarbuds

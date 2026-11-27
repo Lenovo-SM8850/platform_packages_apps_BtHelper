@@ -8,6 +8,8 @@
 
 package com.android.bluetooth.bthelper.utils
 
+import android.bluetooth.BluetoothSocket
+import com.android.bluetooth.bthelper.pods.PodsHeadTracker
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -73,9 +75,9 @@ object AACPManager {
 
         fun onControlCommandReceived(controlCommand: ByteArray)
 
-        fun onHeadTrackingReceived(headTracking: ByteArray)
+        fun onHeadTrackingReceived(socket: BluetoothSocket, packet: ByteArray)
 
-        fun onUnknownPacketReceived(packet: ByteArray)
+        fun onUnknownPacketReceived(socket: BluetoothSocket, packet: ByteArray)
 
         fun onProximityKeysReceived(proximityKeys: ByteArray)
 
@@ -203,13 +205,26 @@ object AACPManager {
         return opcode + data
     }
 
-    fun receivePacket(packet: ByteArray) {
+    fun receivePacket(socket: BluetoothSocket, packet: ByteArray) {
         var offset = 0
         while (packet.size - offset >= 6 && hasDataHeader(packet, offset) &&
             packet[offset + 5] == 0.toByte()
         ) {
+            if (packet[offset + 4] == Opcodes.HEADTRACKING) {
+                val size = PodsHeadTracker.recordSize(packet, offset) ?: return
+                val end = offset + size
+                receiveNotification(
+                    socket,
+                    if (offset == 0 && end == packet.size) packet else packet.copyOfRange(offset, end),
+                )
+                offset = end
+                continue
+            }
             if (packet[offset + 4] != Opcodes.CONTROL_COMMAND) {
-                receiveNotification(if (offset == 0) packet else packet.copyOfRange(offset, packet.size))
+                receiveNotification(
+                    socket,
+                    if (offset == 0) packet else packet.copyOfRange(offset, packet.size),
+                )
                 return
             }
 
@@ -238,7 +253,7 @@ object AACPManager {
         callback?.onControlCommandReceived(packet)
     }
 
-    private fun receiveNotification(packet: ByteArray) {
+    private fun receiveNotification(socket: BluetoothSocket, packet: ByteArray) {
         when (packet[4]) {
             Opcodes.BATTERY_INFO -> {
                 callback?.onBatteryInfoReceived(packet)
@@ -253,7 +268,7 @@ object AACPManager {
                 if (packet.size < 70) {
                     return
                 }
-                callback?.onHeadTrackingReceived(packet)
+                callback?.onHeadTrackingReceived(socket, packet)
             }
             Opcodes.PROXIMITY_KEYS_RSP -> {
                 callback?.onProximityKeysReceived(packet)
@@ -339,7 +354,7 @@ object AACPManager {
                 eqData = FloatArray(8) { i -> eq1.get(i) }
             }
             else -> {
-                callback?.onUnknownPacketReceived(packet)
+                callback?.onUnknownPacketReceived(socket, packet)
             }
         }
     }
@@ -389,11 +404,11 @@ object AACPManager {
         )
     }
 
-    fun sendStartHeadTracking(alter: Boolean): Boolean {
-        return sendDataPacket(createStartHeadTrackingPacket(alter))
+    fun sendStartHeadTracking(socket: BluetoothSocket, alter: Boolean, intervalUs: Int): Boolean {
+        return sendMotionPacket(socket, createStartHeadTrackingPacket(alter, intervalUs))
     }
 
-    fun createStartHeadTrackingPacket(alter: Boolean): ByteArray {
+    fun createStartHeadTrackingPacket(alter: Boolean, intervalUs: Int = 40_000): ByteArray {
         val opcode = byteArrayOf(Opcodes.HEADTRACKING, 0x00)
         val data =
             if (!alter) {
@@ -446,11 +461,32 @@ object AACPManager {
                     0x00,
                 )
             }
+        ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).putInt(data.size - 4, intervalUs)
         return opcode + data
     }
 
-    fun sendStopHeadTracking(alter: Boolean): Boolean {
-        return sendDataPacket(createStopHeadTrackingPacket(alter))
+    @Synchronized
+    fun setMotionServiceInterval(socket: BluetoothSocket, service: Int, intervalUs: Int): Boolean {
+        val config = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN)
+            .put(1.toByte()).putInt(intervalUs).array()
+        // RTBuddy SensorDataWX: sequence followed by the motion service setting.
+        val body = byteArrayOf(
+            0x08, motionSequence.toByte(), 0x42, 0x0b, 0x08, service.toByte(),
+            0x10, 0x02, 0x1a, 0x05,
+        ) + config
+        motionSequence = if (motionSequence == 127) 1 else motionSequence + 1
+        val header = byteArrayOf(Opcodes.HEADTRACKING, 0, 0, 0, 0x10, 0, body.size.toByte(), 0)
+        return sendMotionPacket(socket, header + body)
+    }
+
+    private var motionSequence = 1
+
+    fun sendStopHeadTracking(socket: BluetoothSocket, alter: Boolean): Boolean {
+        return sendMotionPacket(socket, createStopHeadTrackingPacket(alter))
+    }
+
+    private fun sendMotionPacket(socket: BluetoothSocket, payload: ByteArray): Boolean {
+        return sendPacket(createDataPacket(payload), socket)
     }
 
     fun createStopHeadTrackingPacket(alter: Boolean): ByteArray {
