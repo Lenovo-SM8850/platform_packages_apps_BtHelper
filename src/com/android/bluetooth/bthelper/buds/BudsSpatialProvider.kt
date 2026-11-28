@@ -19,7 +19,7 @@ class BudsSpatialProvider : ContentProvider() {
     private lateinit var controller: BudsSpatialController
 
     override fun onCreate(): Boolean {
-        controller = BudsSpatialController(requireNotNull(context).applicationContext)
+        controller = BudsSpatialController.getInstance(requireNotNull(context))
         return true
     }
 
@@ -37,7 +37,7 @@ class BudsSpatialProvider : ContentProvider() {
         val identity = Binder.clearCallingIdentity()
         try {
             if (!BudsSpatialController.isCurrentUser()) return null
-            val state = controller.state(address) ?: return null
+            val state = controller.state(address)?.takeIf { it.spatialSupported } ?: return null
             return when (method) {
                 "getState" -> Bundle().apply {
                     putBoolean("spatial", state.switches.spatial)
