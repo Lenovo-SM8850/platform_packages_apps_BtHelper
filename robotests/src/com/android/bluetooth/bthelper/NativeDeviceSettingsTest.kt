@@ -12,9 +12,7 @@ import com.android.bluetooth.bthelper.utils.models.AirPodsPro2
 import com.android.settingslib.bluetooth.devicesettings.ActionSwitchPreference
 import com.android.settingslib.bluetooth.devicesettings.ActionSwitchPreferenceState
 import com.android.settingslib.bluetooth.devicesettings.DeviceSettingId
-import com.android.settingslib.bluetooth.devicesettings.DeviceSettingPreferenceState
 import com.android.settingslib.bluetooth.devicesettings.DeviceSettingState
-import com.android.settingslib.bluetooth.devicesettings.MultiTogglePreference
 import com.android.settingslib.bluetooth.devicesettings.MultiTogglePreferenceState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -32,123 +30,75 @@ class NativeDeviceSettingsTest {
         session = 1,
         connected = true,
         declared = AccessoryControls.profile(AirPodsPro2()),
-        confirmed = mapOf(Control.LISTENING_MODE to 3),
+        confirmed = mapOf(Control.ALTERNATE_HEAD_TRACKING_PACKETS to 0, Control.LISTENING_MODE to 3),
     )
 
     @Test
-    fun listeningModeUsesFilteredOrderAndDecodesPositionalSelection() {
-        val modes = anc(connected)
-        val labels = context.resources.getStringArray(R.array.listening_modes)
-        assertEquals(listOf(labels[1], labels[2], labels[3], labels[0]), modes.toggleInfos.map { it.label })
-        assertEquals(1, modes.state)
-        assertEquals(4, mapper.decode(connected, toggle(NativeSettingIds.ANC, 2, modes.extras))?.value)
-        assertEquals(1, mapper.decode(connected, toggle(NativeSettingIds.ANC, 3, modes.extras))?.value)
-
-        val offDisabled = connected.copy(confirmed = connected.confirmed + (Control.OFF_LISTENING_MODE to 0))
-        val filtered = anc(offDisabled)
-        assertEquals(listOf(labels[1], labels[2], labels[3]), filtered.toggleInfos.map { it.label })
-        assertEquals(1, filtered.state)
-        assertNull(mapper.decode(offDisabled, toggle(NativeSettingIds.ANC, 0, modes.extras)))
-        assertNull(mapper.decode(offDisabled, toggle(NativeSettingIds.ANC, 3, filtered.extras)))
-        assertEquals(2, mapper.decode(offDisabled, toggle(NativeSettingIds.ANC, 0, filtered.extras))?.value)
+    fun alternateMotionIsTheOnlyProvidedControl() {
+        val rendered = alternate(connected)
+        assertFalse(rendered.checked)
+        assertTrue(rendered.isAllowedChangingState)
+        assertEquals(1, mapper.decode(connected, switch(true, rendered.extras))?.value)
+        assertNull(mapper.decode(connected, switch(false, rendered.extras)))
     }
 
     @Test
-    fun unknownValuesWrongTypesAndPendingChangesCannotBecomeCommands() {
-        val anc = anc(connected)
-        assertNull(mapper.decode(connected, toggle(NativeSettingIds.ANC, 0, Bundle.EMPTY)))
-        assertNull(mapper.decode(connected, toggle(NativeSettingIds.ANC, Int.MAX_VALUE, anc.extras)))
-        assertNull(mapper.decode(connected, toggle(9999, 0, anc.extras)))
-        val wrong = ActionSwitchPreferenceState.Builder().setChecked(true).setExtras(anc.extras).build()
-        assertNull(mapper.decode(connected, update(NativeSettingIds.ANC, wrong)))
-        val invalid = connected.copy(confirmed = mapOf(Control.LISTENING_MODE to 99))
-        assertFalse(mapper.settings(invalid).any { it.settingId == NativeSettingIds.ANC })
-        assertFalse(mapper.settings(connected).any { it.settingId == NativeSettingIds.PERSONALIZED_VOLUME })
-        assertNull(mapper.decode(invalid, toggle(NativeSettingIds.ANC, 0, anc.extras)))
-        val pending = connected.copy(requested = mapOf(Control.LISTENING_MODE to AccessoryControls.Pending(1, 2)))
-        assertEquals(anc.state, anc(pending).state)
-        assertFalse(anc(pending).isAllowedChangingState)
-        assertNull(mapper.decode(pending, toggle(NativeSettingIds.ANC, 0, anc.extras)))
+    fun unknownValuesAndWrongTypesCannotBecomeCommands() {
+        val rendered = alternate(connected)
+        assertNull(mapper.decode(connected, switch(true, Bundle.EMPTY)))
+        assertNull(mapper.decode(connected, switch(true, rendered.extras, id = 9999)))
+        assertEquals(1, mapper.settings(connected).size)
+        assertNull(mapper.decode(connected, DeviceSettingState.Builder()
+            .setSettingId(NativeSettingIds.ALTERNATE_HEAD_TRACKING_PACKETS)
+            .setPreferenceState(MultiTogglePreferenceState.Builder()
+                .setState(1).setExtras(rendered.extras).build())
+            .build()))
+        assertTrue(mapper.settings(connected.copy(confirmed = emptyMap())).isEmpty())
+        assertTrue(mapper.settings(connected.copy(declared = 0)).isEmpty())
     }
 
     @Test
-    fun reconnectRestoresRowsWithoutReusingValuesOrCallbacks() {
+    fun reconnectRestoresRowWithoutReusingCallbacks() {
         val layout = mapper.config()
-        val stale = toggle(NativeSettingIds.ANC, 0, anc(connected).extras)
+        val stale = switch(true, alternate(connected).extras)
         val reconnecting = connected.copy(session = 2, connected = false, confirmed = emptyMap())
-        assertEquals(listOf(NativeSettingIds.MORE_SETTINGS_FOOTER), mapper.settings(reconnecting).map { it.settingId })
+        assertTrue(mapper.settings(reconnecting).isEmpty())
         assertNull(mapper.decode(reconnecting, stale))
-        val awaitingReports = reconnecting.copy(connected = true)
-        assertFalse(mapper.settings(awaitingReports).any { it.settingId == NativeSettingIds.ANC })
-        val reconnected = awaitingReports.copy(confirmed = connected.confirmed)
+        val reconnected = reconnecting.copy(connected = true, confirmed = connected.confirmed)
         assertNull(mapper.decode(reconnected, stale))
         assertNull(NativeDeviceSettings(context).decode(connected, stale))
-        assertEquals(2L, mapper.decode(reconnected, toggle(NativeSettingIds.ANC, 0, anc(reconnected).extras))?.session)
+        assertEquals(2L, mapper.decode(reconnected, switch(true, alternate(reconnected).extras))?.session)
         assertEquals(layout.mainContentItems, mapper.config().mainContentItems)
-        assertEquals(layout.moreSettingsItems, mapper.config().moreSettingsItems)
     }
 
     @Test
-    fun nativeLayoutUsesUniqueBoundedIdsAndKeepsPlatformRows() {
+    fun nativeLayoutUsesUniqueIdsAndKeepsPlatformRows() {
         val config = mapper.config()
-        val items = config.mainContentItems + config.moreSettingsItems
-        val provided = items.filter { it.className != null }
-        assertEquals(items.size, items.map { it.settingId }.toSet().size)
-        assertEquals(1001, provided.single { it.settingId == DeviceSettingId.DEVICE_SETTING_ID_ANC }.settingId)
-        assertTrue(provided.filter { it.settingId != 1001 }.all { it.settingId in 1100..1299 })
-        assertTrue(provided.all {
-            it.className == BtHelperDeviceSettingsProviderService::class.java.name &&
-                it.intentAction == DEVICE_SETTINGS_PROVIDER_ACTION && !it.isOptional
-        })
-        assertEquals("bluetooth_profiles", items.single { it.settingId == DeviceSettingId.DEVICE_SETTING_ID_BLUETOOTH_PROFILES }.preferenceKey)
-        assertEquals("spatial_audio_group", items.single { it.settingId == DeviceSettingId.DEVICE_SETTING_ID_SPATIAL_AUDIO_MULTI_TOGGLE }.preferenceKey)
-        assertEquals(1, config.mainContentItems.count { it.settingId == NativeSettingIds.MORE_SETTINGS })
-        val mainIds = config.mainContentItems.map { it.settingId }
-        val moreIds = config.moreSettingsItems.map { it.settingId }
-        assertTrue(mainIds.containsAll(listOf(
-            NativeSettingIds.ANC, NativeSettingIds.AUTOMATIC_EAR_DETECTION,
-            NativeSettingIds.PERSONALIZED_VOLUME, NativeSettingIds.CONVERSATION_AWARENESS,
-        )))
-        assertTrue(moreIds.containsAll(listOf(
-            NativeSettingIds.PAUSE_MUSIC_WHEN_SPEAKING, NativeSettingIds.RELATIVE_CONVERSATION_VOLUME,
-            NativeSettingIds.HEAD_GESTURES, NativeSettingIds.DISCONNECT_WHEN_NOT_WEARING,
-            NativeSettingIds.ALTERNATE_HEAD_TRACKING_PACKETS, NativeSettingIds.LOW_LATENCY_AUDIO,
-        )))
+        val items = config.mainContentItems
+        val ids = items.map { it.settingId }
+        val provided = items.single { it.className != null }
+        assertEquals(items.size, ids.toSet().size)
+        assertEquals(NativeSettingIds.ALTERNATE_HEAD_TRACKING_PACKETS, provided.settingId)
+        assertEquals(BtHelperDeviceSettingsProviderService::class.java.name, provided.className)
+        assertEquals(DEVICE_SETTINGS_PROVIDER_ACTION, provided.intentAction)
+        assertFalse(provided.isOptional)
+        assertEquals("spatial_audio_group", items[items.indexOf(provided) - 1].preferenceKey)
+        assertTrue(items.any { it.preferenceKey == "bluetooth_profiles" })
+        assertTrue(items.any { it.preferenceKey == "bluetooth_audio_device_type_group" })
+        assertTrue(items.any { it.preferenceKey == "device_id_override_group" })
+        assertFalse(ids.contains(DeviceSettingId.DEVICE_SETTING_ID_MORE_SETTINGS))
+        assertTrue(config.moreSettingsItems.isEmpty())
     }
 
-    @Test
-    fun advancedRowsDecodeOnlyReportedSupportedState() {
-        val state = connected.copy(confirmed = connected.confirmed + mapOf(
-            Control.LISTENING_MODE_CYCLE to 2,
-            Control.PRESS_SPEED to 1,
-            Control.ADAPTIVE_NOISE_LEVEL to 37,
-        ))
-        val settings = mapper.settings(state).associate { it.settingId to it.preference }
-        val cycleAnc = settings[NativeSettingIds.CYCLE_NOISE_CANCELLATION] as ActionSwitchPreference
-        val cycleTransparency = settings[NativeSettingIds.CYCLE_TRANSPARENCY] as ActionSwitchPreference
-        assertFalse(cycleAnc.isAllowedChangingState)
-        assertNull(mapper.decode(state, switch(NativeSettingIds.CYCLE_NOISE_CANCELLATION, false, cycleAnc.extras)))
-        assertEquals(6, mapper.decode(state, switch(NativeSettingIds.CYCLE_TRANSPARENCY, true, cycleTransparency.extras))?.value)
+    private fun alternate(state: State) = mapper.settings(state)
+        .single().preference as ActionSwitchPreference
 
-        val speed = settings[NativeSettingIds.PRESS_SPEED] as MultiTogglePreference
-        assertEquals(1, speed.state)
-        assertEquals(2, mapper.decode(state, toggle(NativeSettingIds.PRESS_SPEED, 2, speed.extras))?.value)
-        val noise = settings[NativeSettingIds.ADAPTIVE_NOISE_LEVEL] as MultiTogglePreference
-        assertEquals(3, noise.state)
-        assertEquals(context.getString(R.string.native_percent, 37), noise.toggleInfos[3].label)
-        assertNull(mapper.decode(state, toggle(NativeSettingIds.ADAPTIVE_NOISE_LEVEL, 3, noise.extras)))
-        assertEquals(50, mapper.decode(state, toggle(NativeSettingIds.ADAPTIVE_NOISE_LEVEL, 1, noise.extras))?.value)
-    }
-
-    private fun anc(state: State) = mapper.settings(state)
-        .single { it.settingId == NativeSettingIds.ANC }.preference as MultiTogglePreference
-
-    private fun toggle(id: Int, index: Int, extras: Bundle) = update(id,
-        MultiTogglePreferenceState.Builder().setState(index).setExtras(extras).build())
-
-    private fun switch(id: Int, checked: Boolean, extras: Bundle) = update(id,
-        ActionSwitchPreferenceState.Builder().setChecked(checked).setExtras(extras).build())
-
-    private fun update(id: Int, state: DeviceSettingPreferenceState) =
-        DeviceSettingState.Builder().setSettingId(id).setPreferenceState(state).build()
+    private fun switch(
+        checked: Boolean,
+        extras: Bundle,
+        id: Int = NativeSettingIds.ALTERNATE_HEAD_TRACKING_PACKETS,
+    ) = DeviceSettingState.Builder()
+        .setSettingId(id)
+        .setPreferenceState(ActionSwitchPreferenceState.Builder().setChecked(checked).setExtras(extras).build())
+        .build()
 }

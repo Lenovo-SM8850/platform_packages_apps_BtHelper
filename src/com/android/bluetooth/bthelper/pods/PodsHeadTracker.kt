@@ -100,8 +100,6 @@ internal class PodsHeadTracker(private val spatializer: Spatializer) {
         val gx: Double,
         val gy: Double,
         val gz: Double,
-        val horizontal: Int,
-        val vertical: Int,
     )
 
     companion object {
@@ -187,8 +185,6 @@ internal class PodsHeadTracker(private val spatializer: Spatializer) {
                 buffer.getShort(26) / 512.0,
                 buffer.getShort(28) / 512.0,
                 buffer.getShort(30) / 512.0,
-                buffer.getShort(28).toInt(),
-                buffer.getShort(30).toInt(),
             )
         }
     }

@@ -70,7 +70,6 @@ class BluetoothSocketManager(
                 send(AACPManager.createSetFeatureFlagsPacket())
                 delay(200)
                 send(AACPManager.createRequestNotificationPacket())
-                send(byteArrayOf(AACPManager.Opcodes.REQUEST_EAR_DETECTION, 0x00))
                 delay(200)
                 send(AACPManager.createRequestProximityKeysPacket(keyTypes))
             }

@@ -12,6 +12,7 @@ import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothHeadset
+import android.content.Intent
 import com.android.bluetooth.bthelper.Constants
 
 object BtActionsFilter {
@@ -35,7 +36,7 @@ object BtActionsFilter {
         btActions.add(BluetoothAdapter.ACTION_STATE_CHANGED)
         btActions.add(BluetoothDevice.ACTION_ACL_DISCONNECTED)
         btActions.add(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
-        btActions.add(BluetoothDevice.ACTION_NAME_CHANGED)
+        btActions.add(Intent.ACTION_MY_PACKAGE_REPLACED)
         btActions.add(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
         btActions.add(BluetoothHeadset.ACTION_VENDOR_SPECIFIC_HEADSET_EVENT)
         isRegistered = true

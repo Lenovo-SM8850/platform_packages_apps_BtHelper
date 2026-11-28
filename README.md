@@ -26,11 +26,9 @@ the upstream generic L2CAP fallback patch.
 Settings and SystemUI discover the native Bluetooth device settings services
 through standard Fast Pair customized metadata. Both clients request BtHelper's
 signature permission, `com.android.bluetooth.bthelper.permission.BIND_DEVICE_SETTINGS`.
-Settings hosts listening mode, automatic ear detection, personalized volume and
-conversation awareness in Bluetooth device details. The native More Settings
-page hosts the remaining controls, including relative volume, head gestures and
-low-latency audio. The provider reads and updates the existing PodsService
-session. Binding does not open a connection to the headset.
+Settings hosts the alternate head tracking switch in Bluetooth device details.
+The provider reads and updates the existing PodsService session. Binding does
+not open a connection to the headset.
 Discovery uses the three `DEVICE_SETTINGS_CONFIG_*` fragments in Bluetooth
 metadata key 25. BtHelper appends missing fragments that agree with its own
 endpoint. For a supported bonded headset with the complete GMS Fast Pair
@@ -38,10 +36,6 @@ endpoint, BtHelper instead appends `<BTHELPER_DEVICE_SETTINGS>1</BTHELPER_DEVICE
 and preserves the original fields byte for byte. It leaves other providers and
 conflicting or malformed discovery fields alone. BtHelper clears the retired
 Adapter shortcut URI from its connected devices when upgrading from older builds.
-
-BtHelper requests `LOCAL_MAC_ADDRESS` for AACP cross-device audio routing.
-It reads the adapter address only when routing needs it; a missing or redacted
-address does not prevent service startup or device metadata updates.
 
 Audio profile connection events start the service but do not trigger routing
 decisions. The classic ACL disconnect ends the session. BtHelper does not open
@@ -81,18 +75,9 @@ split AACP battery report identifies compatible earbuds, not their retail SKU.
 An identity-bound `07 13 01 14 20` advertisement identifies the short-format
 Pro 2 variant ([CAPod factory](https://github.com/d4rken-org/capod/blob/d7817d713691fa7601256eef6bdbdcf2cf0e8426/app/src/main/java/eu/darken/capod/pods/core/apple/ble/devices/misc/FakeAirPodsPro2.kt)).
 
-Native Settings uses the existing AACP session state and command path. An
-identified model can establish
-support, but never a current value. Additional settings are enabled only after
-a valid report for their documented payload. A write stays pending until a
-headset report or until it times out; timeout never changes the confirmed value.
-Disconnecting clears pending and confirmed headset values. Wear, conversation
-and gesture reports enable the corresponding Android-side policies, which are
-saved by bonded address. Unpairing forgets those policies and learned capabilities.
-For wire formats see [LibrePods control commands](https://github.com/librepods-org/librepods/blob/89356c08cea3db0b6b54792d9329d09a87cc85fa/docs/control_commands.md).
-IDs without a documented setting payload are not exposed as controls. Routing,
-wear, battery, stem press, proximity keys, and head tracking packets are session
-events, not saved accessory setting values.
+The alternate motion switch uses the bonded AACP session and is saved by
+address. Other accessory controls are delegated to companion apps. Unpairing
+forgets the switch and learned capabilities.
 To inspect the selected model, source and live session without exposing keys:
 `adb shell dumpsys activity service com.android.bluetooth.bthelper/.pods.PodsService`.
 

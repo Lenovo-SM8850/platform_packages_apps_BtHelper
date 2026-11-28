@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import com.android.bluetooth.bthelper.Constants
 import com.android.bluetooth.bthelper.utils.AACPManager.ControlCommand
 import com.android.bluetooth.bthelper.utils.AACPManager.ControlCommandIdentifiers as Wire
+import com.android.bluetooth.bthelper.utils.models.AirPods5
 import com.android.bluetooth.bthelper.utils.models.AirPodsMax
 import com.android.bluetooth.bthelper.utils.models.AirPodsMaxUsbC
 import com.android.bluetooth.bthelper.utils.models.Constants.Capability
@@ -26,6 +27,7 @@ internal object AccessoryControls {
     private const val ADAPTIVE = OFF shl 3
     private const val SWIPE = 1 shl 12
     private const val SLEEP = 1 shl 13
+    private const val ALTERNATE_MOTION = 1 shl 14
     private const val STEM = 1 shl 15
 
     enum class Control(
@@ -86,7 +88,10 @@ internal object AccessoryControls {
         if (Capability.ADAPTIVE_AUDIO in caps) bits = bits or ADAPTIVE
         if (Capability.ADAPTIVE_VOLUME in caps) bits = bits or PERSONAL_VOLUME
         if (Capability.CONVERSATION_AWARENESS in caps) bits = bits or CONVERSATION_CONFIG or CONVERSATION_EVENTS
-        if (Capability.HEAD_GESTURES in caps) bits = bits or HEAD_GESTURE_REPORTS
+        if (Capability.HEAD_GESTURES in caps) {
+            bits = bits or HEAD_GESTURE_REPORTS
+            if (model !is AirPods5) bits = bits or ALTERNATE_MOTION
+        }
         if (Capability.SWIPE_FOR_VOLUME in caps) bits = bits or SWIPE
         if (Capability.SLEEP_DETECTION in caps) bits = bits or SLEEP
         if (Capability.STEM_CONFIG in caps) bits = bits or STEM
@@ -128,7 +133,8 @@ internal object AccessoryControls {
                 Control.AUTOMATIC_EAR_DETECTION, Control.DISCONNECT_WHEN_NOT_WEARING -> hasFeature(WEAR)
                 Control.PAUSE_MUSIC_WHEN_SPEAKING, Control.RELATIVE_CONVERSATION_VOLUME,
                 Control.CONVERSATION_VOLUME -> hasFeature(CONVERSATION_EVENTS)
-                Control.HEAD_GESTURES, Control.ALTERNATE_HEAD_TRACKING_PACKETS -> hasFeature(HEAD_GESTURE_REPORTS)
+                Control.HEAD_GESTURES -> hasFeature(HEAD_GESTURE_REPORTS)
+                Control.ALTERNATE_HEAD_TRACKING_PACKETS -> (declared and ALTERNATE_MOTION) != 0
                 Control.LOW_LATENCY_AUDIO -> latencySupported
                 else -> confirmed.containsKey(control) // Opcode names alone do not establish support.
             }

@@ -12,6 +12,7 @@ import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothHeadset
+import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -20,6 +21,7 @@ import android.os.UserHandle
 import com.android.bluetooth.bthelper.pods.AccessoryControls
 import com.android.bluetooth.bthelper.pods.PodsService
 import com.android.bluetooth.bthelper.utils.BtActionsFilter
+import com.android.bluetooth.bthelper.utils.clearLegacySettingsSlice
 
 internal fun BluetoothDevice.hasPodsService(): Boolean = uuids?.contains(Constants.PODS_UUID) == true
 
@@ -35,6 +37,16 @@ class StartupReceiver : BroadcastReceiver() {
         val action = intent.action
         if (action == null || !BtActionsFilter.shouldHandleAction(action)) return
 
+        if (action == Intent.ACTION_MY_PACKAGE_REPLACED ||
+            (action == BluetoothAdapter.ACTION_STATE_CHANGED &&
+                intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR) ==
+                    BluetoothAdapter.STATE_ON)
+        ) {
+            context.getSystemService(BluetoothManager::class.java)?.adapter?.bondedDevices
+                ?.forEach { it.clearLegacySettingsSlice() }
+            return
+        }
+
         val device: BluetoothDevice =
             intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
                 ?: return
@@ -48,6 +60,12 @@ class StartupReceiver : BroadcastReceiver() {
             return
         }
 
+        if (action == BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED &&
+            intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothAdapter.ERROR) ==
+                BluetoothProfile.STATE_CONNECTED
+        ) {
+            device.clearLegacySettingsSlice()
+        }
         onPodsDetected(context, intent, device)
     }
 
@@ -55,7 +73,6 @@ class StartupReceiver : BroadcastReceiver() {
         if (!device.hasPodsService()) return
 
         when (intent.action) {
-            BluetoothDevice.ACTION_NAME_CHANGED -> maybeRenamePods(context, intent, device)
             // A headset can retain its AACP link while individual audio profiles disconnect.
             BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
                 if (intent.getIntExtra(BluetoothDevice.EXTRA_TRANSPORT, BluetoothDevice.TRANSPORT_AUTO) !=
@@ -90,17 +107,6 @@ class StartupReceiver : BroadcastReceiver() {
             Intent(context, PodsService::class.java).apply {
                 this.action = Constants.ACTION_DISCONNECTED
                 putExtra(BluetoothDevice.EXTRA_DEVICE, device)
-            }
-        context.startServiceAsUser(serviceIntent, UserHandle.CURRENT)
-    }
-
-    private fun maybeRenamePods(context: Context, intent: Intent, device: BluetoothDevice) {
-        val name: String? = intent.getStringExtra(BluetoothDevice.EXTRA_NAME) ?: ""
-        val serviceIntent =
-            Intent(context, PodsService::class.java).apply {
-                this.action = Constants.ACTION_NAME_CHANGED
-                putExtra(BluetoothDevice.EXTRA_DEVICE, device)
-                putExtra(BluetoothDevice.EXTRA_NAME, name)
             }
         context.startServiceAsUser(serviceIntent, UserHandle.CURRENT)
     }
