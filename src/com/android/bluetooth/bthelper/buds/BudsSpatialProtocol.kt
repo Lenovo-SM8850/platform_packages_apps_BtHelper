@@ -91,7 +91,7 @@ internal object BudsSpatialProtocol {
                 val left = modelAt(offset)
                 val right = modelAt(offset + 2)
                 if (left != null && right != null && left != right) return null
-                return (left ?: right)?.takeIf { it.transport == transport }
+                return left ?: right
             }
         }
     }
@@ -99,6 +99,93 @@ internal object BudsSpatialProtocol {
     data class Frame(val id: Int, val payload: ByteArray)
     data class Switches(val spatial: Boolean, val tracking: Boolean)
     data class Sample(val role: Int, val orientation: Rotation)
+    data class Battery(
+        val left: Int?,
+        val right: Int?,
+        val caseLevel: Int?,
+        val leftCharging: Boolean?,
+        val rightCharging: Boolean?,
+        val caseCharging: Boolean?,
+    )
+
+    fun battery(frame: Frame, model: Model?, basicStatus: Battery? = null): Battery? {
+        if (model == null) return null
+        val payload = frame.payload
+        val leftOffset = when (frame.id) {
+            STATUS -> 1
+            EXTENDED_STATUS -> 2
+            else -> return null
+        }
+        if (model == Model.BUDS) {
+            // Legacy basic status starts with ear type. Extended status starts with a revision.
+            if (payload.size < leftOffset + 5 ||
+                (frame.id == EXTENDED_STATUS && payload.u8(0) !in 1..3)
+            ) return null
+            return Battery(
+                left = payload.batteryLevel(leftOffset),
+                right = payload.batteryLevel(leftOffset + 1),
+                caseLevel = null,
+                leftCharging = null,
+                rightCharging = null,
+                caseCharging = null,
+            )
+        }
+        if (payload.size < leftOffset + 6) return null
+
+        val revision = payload.u8(0)
+        val chargingOffset = if (frame.id == STATUS) {
+            if (revision != 1) return null
+            when (model) {
+                Model.BUDS_PLUS, Model.BUDS_LIVE, Model.BUDS_PRO -> null
+                Model.BUDS2, Model.BUDS2_PRO -> 7.takeIf { payload.size > it }
+                else -> 7
+            }
+        } else {
+            val revisions = when (model) {
+                Model.BUDS_PLUS, Model.BUDS2_PRO -> 1..13
+                Model.BUDS_LIVE -> 1..9
+                Model.BUDS_PRO, Model.BUDS2 -> 1..10
+                Model.BUDS_FE, Model.BUDS3, Model.BUDS3_PRO -> 1..2
+                Model.BUDS4, Model.BUDS4_PRO -> 4..4
+                // Their basic status is specified. The extended charging layout is unverified.
+                Model.BUDS, Model.BUDS_CORE, Model.BUDS3_FE -> return null
+            }
+            if (revision !in revisions) return null
+            when (model) {
+                Model.BUDS2 -> 36.takeIf { revision >= 10 }
+                Model.BUDS2_PRO -> {
+                    // The known charging layouts end at the charging byte or the two call options.
+                    if (revision >= 11 && payload.size > 46) return null
+                    43.takeIf { revision >= 11 }
+                }
+                Model.BUDS_FE, Model.BUDS4, Model.BUDS4_PRO -> 43
+                Model.BUDS3, Model.BUDS3_PRO -> 42
+                else -> null
+            }
+        }
+        if (chargingOffset != null && chargingOffset >= payload.size) return null
+
+        val placement = payload.u8(leftOffset + 4)
+        val left = payload.batteryLevel(leftOffset).takeIf { (placement ushr 4) in 1..3 }
+        val right = payload.batteryLevel(leftOffset + 1).takeIf { (placement and 0xf) in 1..3 }
+        val caseOffset = leftOffset + 5
+        // A Buds4 startup extended report uses zero before the case publishes a level.
+        val useBasicCase = model == Model.BUDS4 &&
+            frame.id == EXTENDED_STATUS && payload.u8(caseOffset) == 0
+        val caseLevel = if (useBasicCase) basicStatus?.caseLevel else payload.batteryLevel(caseOffset)
+        val charging = chargingOffset?.let { payload.u8(it) }
+        return Battery(
+            left,
+            right,
+            caseLevel,
+            charging?.let { left != null && it and 0x10 != 0 },
+            charging?.let { right != null && it and 0x04 != 0 },
+            if (useBasicCase) basicStatus?.caseCharging == true
+            else charging?.let { caseLevel != null && it and 0x01 != 0 },
+        )
+    }
+
+    private fun ByteArray.batteryLevel(offset: Int) = u8(offset).takeIf { it in 0..100 }
 
     fun encode(
         id: Int, payload: ByteArray, response: Boolean = false, legacyHeader: Boolean = false,

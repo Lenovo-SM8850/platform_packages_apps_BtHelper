@@ -43,11 +43,19 @@ internal class BudsSpatialController private constructor(private val context: Co
     private val audioManager = requireNotNull(context.getSystemService(AudioManager::class.java))
     private val spatializer = audioManager.spatializer
     private val preferences = context.getSharedPreferences("buds_spatial", Context.MODE_PRIVATE)
+    private val batteryPreferences = context.createDeviceProtectedStorageContext()
+        .getSharedPreferences("buds_battery_metadata", Context.MODE_PRIVATE)
     private val worker = Handler(HandlerThread("BudsSpatial").apply { start() }.looper)
     private val published = ConcurrentHashMap<String, State>()
     // The worker owns the sessions, consumers, profile proxies and retry state.
     private val sessions = mutableMapOf<String, Session>()
     private val profiles = mutableMapOf<Int, BluetoothProfile>()
+    // A full cleanup stays pending until the owned identity keys have also been cleared.
+    private val batteryCleanup = mutableMapOf<String, Boolean>()
+    private val retryBatteryCleanup = Runnable {
+        runOnWorker { batteryCleanup.keys.toList().forEach { clearBattery(it) } }
+    }
+    private val disconnected = mutableSetOf<String>()
     private data class Retry(val delay: Long, val at: Long)
     private val retries = mutableMapOf<String, Retry>()
     private enum class SharedRecovery { RECONNECT, STANDALONE }
@@ -63,6 +71,7 @@ internal class BudsSpatialController private constructor(private val context: Co
             addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
             addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
             addAction(BluetoothLeAudio.ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
             addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
             addAction(BluetoothDevice.ACTION_UUID)
@@ -79,6 +88,30 @@ internal class BudsSpatialController private constructor(private val context: Co
                         intent.action == BluetoothDevice.ACTION_BOND_STATE_CHANGED &&
                             it.bondState == BluetoothDevice.BOND_NONE
                     }?.address
+                    if (device != null) {
+                        val address = device.address
+                        val classic = intent.getIntExtra(
+                            BluetoothDevice.EXTRA_TRANSPORT, BluetoothDevice.TRANSPORT_AUTO,
+                        ) != BluetoothDevice.TRANSPORT_LE
+                        when (intent.action) {
+                            BluetoothDevice.ACTION_ACL_DISCONNECTED -> if (classic) {
+                                disconnected.add(address)
+                                clearBattery(address)
+                            }
+                            BluetoothDevice.ACTION_ACL_CONNECTED -> if (classic) {
+                                disconnected.remove(address)
+                            }
+                            BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
+                            BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED,
+                            BluetoothLeAudio.ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED -> {
+                                if (intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) ==
+                                    BluetoothProfile.STATE_CONNECTED
+                                ) {
+                                    disconnected.remove(address)
+                                }
+                            }
+                        }
+                    }
                     reconcileAfterBroadcast(forgotten)
                     notifySettings()
                 }
@@ -133,6 +166,8 @@ internal class BudsSpatialController private constructor(private val context: Co
         if (forgetAddress != null) {
             sessions[forgetAddress]?.close(retry = false)
             published.remove(forgetAddress)
+            clearBattery(forgetAddress, clearIdentity = true)
+            disconnected.remove(forgetAddress)
             preferences.edit().remove(forgetAddress).apply()
             retries.remove(forgetAddress)
             sharedRecovery.remove(forgetAddress)
@@ -161,6 +196,7 @@ internal class BudsSpatialController private constructor(private val context: Co
         Log.w(TAG, "Spatial control temporarily unavailable", error)
         sessions.values.toList().forEach { it.close(retry = false) }
         sharedRecovery.clear()
+        batteryAddresses().forEach { clearBattery(it) }
         headTrackers.keys.toList().forEach(::removeHeadTracker)
         worker.removeCallbacks(pollTrackers)
     }
@@ -188,14 +224,24 @@ internal class BudsSpatialController private constructor(private val context: Co
     }
 
     private fun reconcile() {
-        val connected = if (isCurrentUser() && adapter?.isEnabled == true) {
+        val active = isCurrentUser() && adapter?.isEnabled == true
+        val connected = if (active) {
             profiles.values.flatMap { it.connectedDevices }
                 .associateBy { it.address }
-                .filterValues { it.bondState == BluetoothDevice.BOND_BONDED && it.isConnected }
+                .filterValues {
+                    it.address !in disconnected &&
+                        it.bondState == BluetoothDevice.BOND_BONDED && it.isConnected
+                }
         } else {
             emptyMap()
         }
         sdpRequested.retainAll(connected.keys)
+        retries.keys.retainAll(connected.keys)
+        batteryAddresses().filter { address ->
+            !active || address in batteryCleanup || address in disconnected ||
+                (address !in connected && (address in sessions ||
+                    adapter?.getRemoteDevice(address)?.isConnected != true))
+        }.forEach { clearBattery(it) }
         val trackingEligible = mutableSetOf<String>()
         val demanded = mutableSetOf<String>()
         for ((address, device) in connected) {
@@ -205,10 +251,11 @@ internal class BudsSpatialController private constructor(private val context: Co
             val hasStandaloneService = hasService(device, transport)
             val supportsShared = transport == Protocol.Transport.BUDS
             val supportsSpatial = model?.supportsSpatialControl ?: (saved != null)
-            if (!supportsSpatial) continue
+            val batteryEnabled = model != null
+            if (!supportsSpatial && !batteryEnabled) continue
             val trackingEnabled = saved?.spatial == true && saved.tracking
             // The virtual socket has no peer SDP record.
-            if (!hasStandaloneService && (!supportsShared || !trackingEnabled)) {
+            if (!hasStandaloneService && (!supportsShared || !(trackingEnabled || batteryEnabled))) {
                 if (model != null || saved != null) requestSdp(device)
                 continue
             }
@@ -216,16 +263,19 @@ internal class BudsSpatialController private constructor(private val context: Co
                 trackingEligible.add(address)
                 headTrackers.getOrPut(address) { BudsHeadTracker(spatializer, address) }
             }
-            if (address !in trackingEligible || address !in reportingTrackers) continue
+            if (!batteryEnabled && (address !in trackingEligible || address !in reportingTrackers)) continue
 
             demanded.add(address)
-            if (address in sessions ||
-                SystemClock.elapsedRealtime() < (retries[address]?.at ?: 0L)
-            ) continue
+            val session = sessions[address]
+            if (session != null) {
+                session.updatePose()
+                continue
+            }
+            if (SystemClock.elapsedRealtime() < (retries[address]?.at ?: 0L)) continue
             if (supportsShared && sharedRecovery[address] != SharedRecovery.STANDALONE &&
                 startSession(device, transport, model, shared = true)
             ) continue
-            if (!hasStandaloneService) {
+            if (!hasStandaloneService && !batteryEnabled) {
                 sharedRecovery[address] = SharedRecovery.STANDALONE
                 requestSdp(device)
                 continue
@@ -329,6 +379,102 @@ internal class BudsSpatialController private constructor(private val context: Co
         preferences.edit().putInt(address, value).apply()
     }
 
+    private fun publishBattery(
+        device: BluetoothDevice, model: Protocol.Model?, battery: Protocol.Battery,
+    ) {
+        val address = device.address
+        if (batteryCleanup[address] == true && !clearBattery(address)) return
+        if (battery.left == null && battery.right == null && battery.caseLevel == null) {
+            clearBattery(address)
+            return
+        }
+
+        batteryCleanup.remove(address)
+        // Preserve the existing Android unknown marker for the Buds4 layout.
+        val unknown = BluetoothDevice.BATTERY_LEVEL_UNKNOWN.takeIf { model == Protocol.Model.BUDS4 }
+        val values = mapOf(
+            BluetoothDevice.METADATA_UNTETHERED_LEFT_BATTERY to (battery.left ?: unknown)?.toString(),
+            BluetoothDevice.METADATA_UNTETHERED_RIGHT_BATTERY to (battery.right ?: unknown)?.toString(),
+            BluetoothDevice.METADATA_UNTETHERED_CASE_BATTERY to (battery.caseLevel ?: unknown)?.toString(),
+            BluetoothDevice.METADATA_UNTETHERED_LEFT_CHARGING to battery.leftCharging?.toString()?.uppercase(),
+            BluetoothDevice.METADATA_UNTETHERED_RIGHT_CHARGING to battery.rightCharging?.toString()?.uppercase(),
+            BluetoothDevice.METADATA_UNTETHERED_CASE_CHARGING to battery.caseCharging?.toString()?.uppercase(),
+        )
+        var complete = true
+        for ((key, value) in values) {
+            val updated = if (value != null) {
+                publishBatteryValue(device, key, value)
+            } else {
+                clearBatteryValue(device, key)
+            }
+            if (!updated) complete = false
+        }
+        if (complete && publishBatteryValue(device, BluetoothDevice.METADATA_IS_UNTETHERED_HEADSET, "TRUE")) {
+            publishBatteryValue(
+                device, BluetoothDevice.METADATA_DEVICE_TYPE, BluetoothDevice.DEVICE_TYPE_UNTETHERED_HEADSET,
+            )
+        }
+    }
+
+    private fun publishBatteryValue(device: BluetoothDevice, key: Int, value: String): Boolean {
+        val entry = batteryKey(device.address, key)
+        val bytes = value.encodeToByteArray()
+        return runCatching {
+            val current = device.getMetadata(key)
+            val owned = batteryPreferences.getString(entry, null)
+            if (current?.contentEquals(bytes) == true) {
+                owned == null || owned == value || batteryPreferences.edit().remove(entry).commit()
+            } else if (device.setMetadata(key, bytes)) {
+                batteryPreferences.edit().putString(entry, value).commit()
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun batteryKey(address: String, key: Int) = "$address/$key"
+
+    private fun batteryAddresses(): Set<String> = batteryPreferences.all.keys
+        .map { it.substringBefore('/') }
+        .filter { BluetoothAdapter.checkBluetoothAddress(it) }
+        .toSet()
+
+    private fun clearBattery(address: String, clearIdentity: Boolean = false): Boolean {
+        val removeIdentity = clearIdentity || batteryCleanup[address] == true
+        val order = if (removeIdentity) FULL_BATTERY_CLEAR_ORDER else BATTERY_CLEAR_ORDER
+        val keys = order.filter { batteryPreferences.contains(batteryKey(address, it)) }
+        if (keys.isEmpty()) {
+            batteryCleanup.remove(address)
+            return true
+        }
+        batteryCleanup[address] = removeIdentity
+        val bluetooth = adapter?.takeIf { it.isEnabled } ?: return false
+        val device = bluetooth.getRemoteDevice(address)
+        for (key in keys) {
+            if (!clearBatteryValue(device, key)) {
+                if (isCurrentUser() && !worker.hasCallbacks(retryBatteryCleanup)) {
+                    worker.postDelayed(retryBatteryCleanup, RETRY_MS)
+                }
+                return false
+            }
+        }
+        batteryCleanup.remove(address)
+        return true
+    }
+
+    private fun clearBatteryValue(device: BluetoothDevice, key: Int): Boolean {
+        val entry = batteryKey(device.address, key)
+        val owned = batteryPreferences.getString(entry, null) ?: return true
+        return runCatching {
+            val current = device.getMetadata(key)
+            when {
+                current == null -> isCurrentUser()
+                !current.contentEquals(owned.encodeToByteArray()) -> true
+                else -> device.setMetadata(key, byteArrayOf())
+            } && batteryPreferences.edit().remove(entry).commit()
+        }.getOrDefault(false)
+    }
+
     private fun notifySettings() {
         context.contentResolver.notifyChange(BudsSpatialProvider.URI, null)
     }
@@ -351,19 +497,22 @@ internal class BudsSpatialController private constructor(private val context: Co
         private var outputReady = false
         private var pending: Protocol.Switches? = null
         private var peerModel = model
+        private var basicBattery: Protocol.Battery? = null
         private var sensorQueries = 0
+        private var handshakeDeadline = 0L
+
+        private fun wantsPose(): Boolean {
+            val saved = cached(address)?.switches
+            return saved?.spatial == true && saved.tracking && address in reportingTrackers
+        }
 
         private val spatialSupported: Boolean
             get() = peerModel?.supportsSpatialControl ?: (cached(address) != null)
 
         fun start() {
             post(if (shared) SHARED_CONNECT_TIMEOUT_MS else HANDSHAKE_TIMEOUT_MS) {
-                if (sessions[address] !== this) return@post
-                if (shared) {
-                    if (attachStartedAt == 0L) recoverShared()
-                } else if (!hasControlState()) {
-                    close()
-                }
+                if (sessions[address] !== this || outputReady) return@post
+                if (shared) recoverShared() else close()
             }
             Thread({
                 try {
@@ -372,7 +521,7 @@ internal class BudsSpatialController private constructor(private val context: Co
                     post {
                         if (sessions[address] !== this) return@post
                         outputReady = true
-                        if (shared) updatePose() else querySpatialSensor()
+                        updatePose()
                     }
                     Protocol.read(socket.inputStream, transport.legacyHeader) { frame ->
                         if (frame.id == Protocol.SENSOR_EVENT &&
@@ -388,7 +537,9 @@ internal class BudsSpatialController private constructor(private val context: Co
                                 loggedInvalidPose = true
                                 Log.d(TAG, "Invalid pose payload size=${frame.payload.size}")
                             }
-                        } else if (!shared) {
+                        } else if (!shared || frame.id == Protocol.STATUS ||
+                            frame.id == Protocol.EXTENDED_STATUS
+                        ) {
                             post { onFrame(frame) }
                         }
                     }
@@ -410,31 +561,47 @@ internal class BudsSpatialController private constructor(private val context: Co
         }
 
         private fun querySpatialSensor() {
-            if (!outputReady || !spatialSupported || sensorQueries != 0) return
+            if (!outputReady || !spatialSupported || sensorSupported || sensorQueries != 0) return
             sendSensorQuery()
         }
 
         private fun sendSensorQuery() {
-            if (sessions[address] !== this || sensorSupported ||
-                sensorQueries >= MAX_SENSOR_QUERIES || !control(Protocol.QUERY_SENSOR)
-            ) return
+            if (sessions[address] !== this || sensorSupported) return
+            if (!wantsPose()) {
+                sensorQueries = 0
+                return
+            }
+            if (sensorQueries >= MAX_SENSOR_QUERIES || !control(Protocol.QUERY_SENSOR)) return
             sensorQueries++
             post(SENSOR_QUERY_RETRY_MS) { sendSensorQuery() }
         }
 
         private fun onFrame(frame: Protocol.Frame) {
-            if (sessions[address] !== this || !isCurrentUser()) return
+            if (sessions[address] !== this || !isCurrentUser() || address in disconnected ||
+                !device.isConnected || device.bondState != BluetoothDevice.BOND_BONDED
+            ) return
             when (frame.id) {
                 Protocol.STATUS -> {
-                    if (spatialSupported) send(Protocol.STATUS, byteArrayOf(0), response = true)
+                    val battery = Protocol.battery(frame, peerModel)
+                    if (!shared && spatialSupported) {
+                        send(Protocol.STATUS, byteArrayOf(0), response = true)
+                    }
+                    if (battery != null && sessions[address] === this) {
+                        basicBattery = battery
+                        publishBattery(device, peerModel, battery)
+                    }
                 }
                 Protocol.EXTENDED_STATUS -> {
                     updatePeerModel(frame.payload)
-                    if (spatialSupported && pending == null) {
-                        Protocol.initialState(frame.payload)?.let { acceptPeer(it) }
-                        querySpatialSensor()
+                    Protocol.battery(frame, peerModel, basicBattery)?.let {
+                        publishBattery(device, peerModel, it)
                     }
-                    publishCurrent()
+                    if (!shared) {
+                        if (spatialSupported && pending == null) {
+                            Protocol.initialState(frame.payload)?.let { acceptPeer(it) }
+                        }
+                        publishCurrent()
+                    }
                 }
                 Protocol.ACK -> {
                     Protocol.acknowledgedState(frame.payload)?.let(::confirmSpatialRequest)
@@ -460,7 +627,10 @@ internal class BudsSpatialController private constructor(private val context: Co
 
         private fun updatePeerModel(payload: ByteArray) {
             val detected = Protocol.Model.fromStatus(payload, transport, peerModel) ?: return
-            peerModel = detected
+            if (peerModel == detected) return
+            basicBattery = null
+            if (peerModel != null) clearBattery(address, clearIdentity = true)
+            peerModel = detected.takeIf { it.transport == transport }
         }
 
         private fun syncPeerTracking(target: Protocol.Switches) {
@@ -512,16 +682,27 @@ internal class BudsSpatialController private constructor(private val context: Co
                 return
             }
             val saved = cached(address)?.switches
+            val demand = saved?.spatial == true && saved.tracking && address in reportingTrackers
             if (shared) {
-                val demand = saved?.spatial == true && saved.tracking && address in reportingTrackers
                 updateSharedPose(demand)
-                if (!demand) close(retry = false)
                 return
             }
+            if (demand && outputReady && !hasControlState()) {
+                if (handshakeDeadline == 0L) {
+                    val deadline = SystemClock.elapsedRealtime() + HANDSHAKE_TIMEOUT_MS
+                    handshakeDeadline = deadline
+                    post(HANDSHAKE_TIMEOUT_MS) {
+                        if (sessions[address] === this && handshakeDeadline == deadline &&
+                            wantsPose() && !hasControlState()
+                        ) close()
+                    }
+                }
+                querySpatialSensor()
+            } else {
+                handshakeDeadline = 0L
+            }
             val reported = peer
-            if (!sensorSupported || saved?.spatial != true || !saved.tracking ||
-                address !in reportingTrackers || reported == null || pending != null
-            ) {
+            if (!sensorSupported || !demand || saved == null || reported == null || pending != null) {
                 stopPose()
                 return
             }
@@ -609,7 +790,8 @@ internal class BudsSpatialController private constructor(private val context: Co
 
         private fun recoverShared(reconnect: Boolean = false) {
             // Retry once if an established stream ended. A stalled stream goes to standalone.
-            sharedRecovery[address] = if (reconnect && lastPoseAt != 0L && address !in sharedRecovery) {
+            val established = if (wantsPose()) lastPoseAt != 0L else outputReady
+            sharedRecovery[address] = if (reconnect && established && address !in sharedRecovery) {
                 SharedRecovery.RECONNECT
             } else {
                 SharedRecovery.STANDALONE
@@ -625,7 +807,7 @@ internal class BudsSpatialController private constructor(private val context: Co
             runCatching { socket.close() }
             if (attachStartedAt != 0L) headTrackers[address]?.resetPose()
             if (SystemClock.elapsedRealtime() - startedAt >= HEALTHY_SESSION_MS &&
-                hasControlState()
+                (hasControlState() || (outputReady && peerModel != null))
             ) retries.remove(address)
             if (retry) retryLater(address)
             if (published.remove(address) != null) runCatching { notifySettings() }
@@ -649,6 +831,18 @@ internal class BudsSpatialController private constructor(private val context: Co
         private const val SENSOR_POLL_MS = 250L
         private val SHARED_SENSOR_UUID = UUID.fromString("b09d868f-176c-43b2-9510-320f490e91c6")
         private val SERVICE_UUIDS = Protocol.Transport.entries.associateWith { UUID.fromString(it.service) }
+        private val BATTERY_CLEAR_ORDER = listOf(
+            BluetoothDevice.METADATA_UNTETHERED_CASE_CHARGING,
+            BluetoothDevice.METADATA_UNTETHERED_RIGHT_CHARGING,
+            BluetoothDevice.METADATA_UNTETHERED_LEFT_CHARGING,
+            BluetoothDevice.METADATA_UNTETHERED_CASE_BATTERY,
+            BluetoothDevice.METADATA_UNTETHERED_RIGHT_BATTERY,
+            BluetoothDevice.METADATA_UNTETHERED_LEFT_BATTERY,
+        )
+        private val FULL_BATTERY_CLEAR_ORDER = listOf(
+            BluetoothDevice.METADATA_DEVICE_TYPE,
+            BluetoothDevice.METADATA_IS_UNTETHERED_HEADSET,
+        ) + BATTERY_CLEAR_ORDER
         private val DISABLED_SPATIAL = Protocol.Switches(spatial = false, tracking = false)
         private var instance: BudsSpatialController? = null
 
